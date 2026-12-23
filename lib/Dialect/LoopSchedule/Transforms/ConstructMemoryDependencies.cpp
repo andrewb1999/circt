@@ -353,6 +353,19 @@ static void checkAffineAccessPair(Operation *source, Operation *destination,
       !orderedReadPair(source, destination))
     return;
 
+  // An access that stands for more words than the one its index names (a
+  // `loopschedule.reads_others` load, whose memory reads them for it) meets
+  // any other of that memory: within an iteration what comes before it, and
+  // across iterations from one to the next.
+  if (source->hasAttr("loopschedule.reads_others") ||
+      destination->hasAttr("loopschedule.reads_others")) {
+    if (isIntraIteration ? appearsBefore(source, destination)
+                         : getNumCommonSurroundingLoops(*source, *destination) > 0)
+      results[nameAnalysis.getOperationName(destination)].emplace(
+          nameAnalysis.getOperationName(source), isIntraIteration ? 0 : 1);
+    return;
+  }
+
   // Look for inter-iteration dependences on the same memory location.
   MemRefAccess src(source);
   MemRefAccess dst(destination);
