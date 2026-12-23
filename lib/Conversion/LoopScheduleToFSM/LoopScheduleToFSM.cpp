@@ -9105,8 +9105,13 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
           for (auto &nested : ifOp.getBody().front()) {
             if (auto yieldOp = dyn_cast<LoopScheduleYieldOp>(&nested)) {
               for (auto [res, val] :
-                   llvm::zip(ifOp.getResults(), yieldOp.getOperands()))
+                   llvm::zip(ifOp.getResults(), yieldOp.getOperands())) {
                 mapping.map(res, mapping.lookup(val));
+                // What an `if` yields of a read is the read's data still,
+                // and comes when that does.
+                if (localLoadResults.count(val))
+                  localLoadResults.insert(res);
+              }
               continue;
             }
             if (failed(processOp(&nested, innerGate, innerRaw)))
@@ -12427,8 +12432,13 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(
           for (auto &nested : ifOp.getBody().front()) {
             if (auto yieldOp = dyn_cast<LoopScheduleYieldOp>(&nested)) {
               for (auto [res, val] :
-                   llvm::zip(ifOp.getResults(), yieldOp.getOperands()))
+                   llvm::zip(ifOp.getResults(), yieldOp.getOperands())) {
                 mapping.map(res, mapping.lookup(val));
+                // What an `if` yields of a read is the read's data still,
+                // and comes when that does.
+                if (localLoadResults.count(val))
+                  localLoadResults.insert(res);
+              }
               continue;
             }
             if (failed(processOp(&nested, innerGate)))
