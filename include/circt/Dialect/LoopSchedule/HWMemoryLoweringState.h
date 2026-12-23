@@ -96,6 +96,10 @@ struct HWPortSignals {
   /// (non-posted / non-AXI ports) — treated as tied high (fence is a no-op).
   mlir::Value rdIdle;
   mlir::Value wrIdle;
+  /// A dynamic port whose read data stays as it is until the port takes the
+  /// next request: a consumer that is late reads it there, and need not have
+  /// kept it.
+  bool holdsRdData = false;
   unsigned latency = 0;
 };
 

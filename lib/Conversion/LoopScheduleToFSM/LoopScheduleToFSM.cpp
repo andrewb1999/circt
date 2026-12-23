@@ -199,6 +199,9 @@ struct MemPortMapping {
   // tied high (fence is a no-op for non-posted ports).
   Value rdIdle;
   Value wrIdle;
+  // The read data of a dynamic port stays until its next request is taken
+  // (see HWPortSignals::holdsRdData).
+  bool holdsRdData = false;
 };
 
 /// Extend `mp.extraPorts` so port `k` is indexable; no-op for `k == 0`
@@ -5861,6 +5864,7 @@ LogicalResult LoopScheduleToFSMPass::lowerInlineLoopLevel(
     dst.done = src.done;
     dst.wrDone = src.wrDone;
     dst.ready = src.ready;
+    dst.holdsRdData = src.holdsRdData;
     dst.rdIdle = src.rdIdle;
     dst.wrIdle = src.wrIdle;
     for (auto &ep : src.extraPorts) {
@@ -5969,6 +5973,7 @@ LogicalResult LoopScheduleToFSMPass::lowerInlineLoopLevel(
     out.done = mp.done;
     out.wrDone = mp.wrDone;
     out.ready = mp.ready;
+    out.holdsRdData = mp.holdsRdData;
     out.rdIdle = mp.rdIdle;
     out.wrIdle = mp.wrIdle;
   }
@@ -6379,6 +6384,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
           localMemPorts[memInfo.originalArg].rdIdle;
       perFramePorts[i][memInfo.originalArg].wrIdle =
           localMemPorts[memInfo.originalArg].wrIdle;
+      perFramePorts[i][memInfo.originalArg].holdsRdData =
+          localMemPorts[memInfo.originalArg].holdsRdData;
     }
     // The control channels the level carries (see lowerInlineLoopLevel).
     for (auto &[value, mp] : localMemPorts)
@@ -7193,6 +7200,7 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
               dst.done = src.done;
               dst.wrDone = src.wrDone;
               dst.ready = src.ready;
+              dst.holdsRdData = src.holdsRdData;
               dst.rdIdle = src.rdIdle;
               dst.wrIdle = src.wrIdle;
               for (auto &ep : src.extraPorts) {
@@ -8866,6 +8874,12 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
           ei.isLoad ? memPorts.find(portValue)->second.rdData : Value();
       if (!liveRdData)
         continue;
+      // With at most one response waiting, the next request is taken no
+      // earlier than this one's data is consumed, and a memory that holds it
+      // until then is all it takes.
+      if (depth == 1 && eIdxs.size() == 1 &&
+          memPorts.find(portValue)->second.holdsRdData)
+        continue;
       std::string fifoName =
           (namePrefix + "_expect_fifo_" + std::to_string(eIdx)).str();
       Value holdsOne = comb::ICmpOp::create(
@@ -10309,6 +10323,7 @@ LogicalResult LoopScheduleToFSMPass::setupFunctionPrelude(
     mp.done = signals.done;
     mp.wrDone = signals.wrDone;
     mp.ready = signals.ready;
+    mp.holdsRdData = signals.holdsRdData;
     mp.rdIdle = signals.rdIdle;
     mp.wrIdle = signals.wrIdle;
     memPortMap[portValue] = mp;
@@ -11121,6 +11136,8 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
           memPortMap[memInfo.originalArg].rdIdle;
       perEntryPorts[i][memInfo.originalArg].wrIdle =
           memPortMap[memInfo.originalArg].wrIdle;
+      perEntryPorts[i][memInfo.originalArg].holdsRdData =
+          memPortMap[memInfo.originalArg].holdsRdData;
     }
   }
 
@@ -11186,7 +11203,7 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
   // — these get priority-composed back in, so a static access coexisting
   // with a launch in the same frame takes priority during its single
   // firing cycle (and leaves the child's drives untouched otherwise).
-  SmallVector<std::pair<Value, MemPortMapping>> staticDrives;
+  SmallVector<std::pair<Value, MemPortMapping>, 0> staticDrives;
   unsigned staticFrameCounter = 0;
   unsigned staticCapCounter = 0;
 
