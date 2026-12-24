@@ -5099,6 +5099,40 @@ computedInAt(Value yielded, loopschedule::LoopScheduleAtOp atOp,
   return logic;
 }
 
+/// Whether a sequential loop that `frame` launches reads `value` as it is
+/// entered: as an init, or in the condition of its first iteration.
+static bool readOnEntry(loopschedule::LoopScheduleFrameOp frame, Value value) {
+  bool found = false;
+  frame.walk([&](loopschedule::LoopScheduleSequentialOp loop) {
+    if (loop->getParentOfType<loopschedule::LoopScheduleFrameOp>() != frame)
+      return;
+    found |= llvm::is_contained(loop->getOperands(), value);
+    auto terminator = cast<loopschedule::LoopScheduleTerminatorOp>(
+        loop.getScheduleBlock().getTerminator());
+    SmallVector<Value> stack{terminator.getCondition()};
+    DenseSet<Value> seen;
+    while (!stack.empty() && !found) {
+      Value v = stack.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      found |= v == value;
+      Operation *def = v.getDefiningOp();
+      if (!def || !loop->isAncestor(def))
+        continue;
+      unsigned i = cast<OpResult>(v).getResultNumber();
+      if (auto at = dyn_cast<loopschedule::LoopScheduleAtOp>(def))
+        stack.push_back(at.getYieldOp().getOperand(i));
+      else if (auto inner = dyn_cast<loopschedule::LoopScheduleFrameOp>(def))
+        stack.push_back(cast<loopschedule::LoopScheduleYieldOp>(
+                            inner.getBodyBlock().getTerminator())
+                            .getOperand(i));
+      else
+        stack.append(def->operand_begin(), def->operand_end());
+    }
+  });
+  return found;
+}
+
 /// Whether at result `atResult` is held from its own cycle as a value its
 /// at computes by logic (computedInAt), unless the loop's condition is
 /// computed from it: the machine evaluates the condition outside the frames
@@ -6002,6 +6036,15 @@ LogicalResult LoopScheduleToFSMPass::lowerInlineLoopLevel(
     Value notCondNext =
         comb::createOrFoldNot(hw, loc, plan.resolvedCondNext);
     exitEdge = comb::AndOp::create(hw, loc, iterAdvanceEdge, notCondNext);
+    // Or it does not go round at all: COND, which it is entered through, says
+    // so, and the machine leaves from there (unless the level stalls).
+    if (sl.outCondActive >= 0) {
+      Value notCond =
+          comb::createOrFoldNot(hw, loc, plan.resolvedCondEntry);
+      Value skip = comb::AndOp::create(
+          hw, loc, res((unsigned)sl.outCondActive), notCond);
+      exitEdge = comb::OrOp::create(hw, loc, exitEdge, skip);
+    }
   } else {
     Value notCond = comb::createOrFoldNot(hw, loc, plan.resolvedCond);
     exitEdge = comb::AndOp::create(
@@ -6311,6 +6354,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
   // outlined level entering past COND evaluates its condition in IDLE on
   // start, over the inits, through the mux; it keeps it.
   bool readIterArgRegs = env.condEntryBE || !info.entryBypass;
+  // The condition over the inits, for a level that has a COND state.
+  std::optional<Backedge> entryCondBE;
   SmallVector<Value> iterArgRegs;
   for (auto [init, iterArg] :
        llvm::zip(seqOp.getInits(), seqOp.getScheduleBlock().getArguments())) {
@@ -6758,7 +6803,12 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
               std::to_string(res.getResultNumber()) + "_latched");
           Value latched = seq::CompRegClockEnabledOp::create(
               hw, loc, mapped, clk, enable, rst, resetVal, regName);
-          if (afterFrame)
+          // So does a loop that is entered in the frame's last cycle, which is
+          // when it reads its inits and decides if it goes round at all.
+          if (afterFrame || (enableCycle + 1 == numCycles &&
+                             readOnEntry(
+                                 atOp->getParentOfType<LoopScheduleFrameOp>(),
+                                 res)))
             latched = comb::MuxOp::create(hw, loc, enable, mapped, latched);
           // Readable the cycle after the enable.
           pendingCaptures.push_back({atOffset + residual + 1, res, latched});
@@ -7409,7 +7459,16 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
       registerLaunchInvariantFrontier(condV, hw, hwBody, clk, rst,
                                       launchStableRoots, node.prefix,
                                       boundRegCache, boundRegCounter);
-      condBE.setValue(condV);
+      // COND also decides on entry, when the iter-arg registers take the inits
+      // only as it ends: over the inits themselves then (below).
+      if (env.condEntryBE && !info.entryBypass) {
+        entryCondBE = bb.get(i1);
+        hw.setInsertionPointToEnd(hwBody);
+        condBE.setValue(
+            comb::MuxOp::create(hw, loc, fsmFirstIter, *entryCondBE, condV));
+      } else {
+        condBE.setValue(condV);
+      }
       env.resolvedCond = condV;
       if (env.plan)
         env.plan->resolvedCond = condV;
@@ -7542,6 +7601,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
       env.plan->resolvedCondNext = zeroCN;
     if (env.condEntryBE) {
       env.condEntryBE->setValue(zeroCN); // COND-state level: entry via cond
+      if (entryCondBE)
+        entryCondBE->setValue(env.resolvedCond);
       if (env.plan)
         env.plan->resolvedCondEntry = env.resolvedCond;
     }
@@ -7851,8 +7912,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
                                         launchStableRoots, node.prefix,
                                         boundRegCache, boundRegCounter);
       } else if (!info.entryBypass) {
-        // Entered through COND, which decides on the resolved cond: the
-        // entry input is not read.
+        // The slice resisted re-lowering over the inits: the resolved cond
+        // reads the registers, as in a later iteration.
         ceV = env.resolvedCond;
       } else {
         // The slice resisted re-lowering over the inits (should not
@@ -7864,6 +7925,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
             "over the inits for the entry decision");
       }
       env.condEntryBE->setValue(ceV);
+      if (entryCondBE)
+        entryCondBE->setValue(ceV);
       if (env.plan)
         env.plan->resolvedCondEntry = ceV;
     }
@@ -9241,6 +9304,9 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
       // the underlying placeholder's uses, but the local Value snapshot still
       // points at the (now-orphaned) cast op.
       condValue = Value(condValueBE);
+      // So does the kill bit of the condition's own stage.
+      if (condStageIdx > 0)
+        killAtStage[condStageIdx] = condValue;
     }
 
     for (auto [regIdx, val] : llvm::enumerate(regOp.getOperands())) {
