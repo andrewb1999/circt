@@ -10,7 +10,6 @@
 // CHECK:               %[[VAL_4:.*]] = sv.array_index_inout %[[VAL_2]]{{\[}}%[[VAL_5:.*]]] : !hw.inout<uarray<4xi32>>, i2
 // CHECK:               sv.passign %[[VAL_4]], %[[VAL_6:.*]] : i32
 // CHECK:             }
-// CHECK:           }(syncreset : posedge %[[VAL_1]]) {
 // CHECK:           }
 // CHECK:           %[[VAL_7:.*]] = hw.constant 0 : i2
 // CHECK:           %[[VAL_8:.*]] = hw.constant true
@@ -45,14 +44,12 @@ hw.module @d1(in %clk : !seq.clock, in %rst : i1) {
 // CHECK-NEXT:          %[[LOC0:.+]] = sv.array_index_inout %[[MEM]][%{{.+}}]
 // CHECK-NEXT:          sv.passign %[[LOC0]], %{{.+}} : i16
 // CHECK-NEXT:        }
-// CHECK-NEXT:      }(syncreset : posedge %{{.+}}) {
 // CHECK-NEXT:      }
 // CHECK-NEXT:      sv.alwaysff(posedge %{{.+}}) {
 // CHECK-NEXT:        sv.if %{{.+}} {
 // CHECK-NEXT:          %[[LOC1:.+]] = sv.array_index_inout %[[MEM]][%{{.+}}]
 // CHECK-NEXT:          sv.passign %[[LOC1]], %{{.+}} : i16
 // CHECK-NEXT:        }
-// CHECK-NEXT:      }(syncreset : posedge %{{.+}}) {
 // CHECK-NEXT:      }
 // No two ports may write one address in the same cycle (checked out of
 // reset): which write would win is unspecified.

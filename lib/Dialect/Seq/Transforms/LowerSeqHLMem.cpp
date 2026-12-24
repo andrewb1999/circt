@@ -88,7 +88,9 @@ public:
     // turns a memory written by two ports in the same process into
     // registers. Two ports writing one address in the same cycle collide:
     // a block RAM keeps neither write reliably, and the order of the blocks
-    // in simulation is unspecified.
+    // in simulation is unspecified. Reset has no say in them, as nothing is in
+    // the memory before it: Vivado takes a port that also reads for one of an
+    // UltraRAM only if the write is under its enable alone.
     for (auto writeOp : writeOps)
       if (writeOp.getLatency() != 1)
         return rewriter.notifyMatchFailure(
@@ -108,8 +110,7 @@ public:
       Value en = writeOp.getWrEn();
       writes.push_back({loc, addr, en});
       sv::AlwaysFFOp::create(
-          rewriter, loc, sv::EventControl::AtPosEdge, hwClk,
-          sv::ResetType::SyncReset, sv::EventControl::AtPosEdge, rst, [&] {
+          rewriter, loc, sv::EventControl::AtPosEdge, hwClk, [&] {
             // Perform write upon write enable being high.
             sv::IfOp::create(rewriter, loc, en, [&] {
               Value memLoc =
