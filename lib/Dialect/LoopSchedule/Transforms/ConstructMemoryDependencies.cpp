@@ -104,6 +104,15 @@ static bool appearsBefore(Operation *a, Operation *b) {
   return false;
 }
 
+/// The innermost loop around both, of whatever kind; null if there is none.
+static Operation *nearestCommonLoop(Operation *a, Operation *b) {
+  for (Operation *loop = a->getParentOfType<LoopLikeOpInterface>(); loop;
+       loop = loop->getParentOfType<LoopLikeOpInterface>())
+    if (loop->isAncestor(b))
+      return loop;
+  return nullptr;
+}
+
 namespace {
 struct MemoryDependence {
   MemoryDependence(StringRef source, unsigned int distance,
@@ -348,19 +357,21 @@ static void checkAffineAccessPair(Operation *source, Operation *destination,
   // driver already skips them); without this, a fully-unrolled body with
   // N loads of one memory pays N^2 dependence solves for edges the
   // scheduler never needed. Destructive reads are the exception — see
-  // `orderedReadPair`.
+  // `orderedReadPair`. So is one that says it depends on a load whose memory
+  // reads for it: they share a port, which the schedule cannot see.
+  bool readsOthers = source->hasAttr("loopschedule.reads_others") ||
+                     destination->hasAttr("loopschedule.reads_others");
   if (isLoadLike(source) && isLoadLike(destination) &&
-      !orderedReadPair(source, destination))
+      !orderedReadPair(source, destination) && !readsOthers)
     return;
 
   // An access that stands for more words than the one its index names (a
   // `loopschedule.reads_others` load, whose memory reads them for it) meets
   // any other of that memory: within an iteration what comes before it, and
   // across iterations from one to the next.
-  if (source->hasAttr("loopschedule.reads_others") ||
-      destination->hasAttr("loopschedule.reads_others")) {
+  if (readsOthers) {
     if (isIntraIteration ? appearsBefore(source, destination)
-                         : getNumCommonSurroundingLoops(*source, *destination) > 0)
+                         : nearestCommonLoop(source, destination) != nullptr)
       results[nameAnalysis.getOperationName(destination)].emplace(
           nameAnalysis.getOperationName(source), isIntraIteration ? 0 : 1);
     return;
@@ -407,6 +418,22 @@ static void checkAffineAccessPair(Operation *source, Operation *destination,
   // Requested depth might not be a valid comparison if they do not belong
   // to the same loop nest
   auto numCommonLoops = getNumCommonSurroundingLoops(*source, *destination);
+
+  // The analysis below goes by the affine loops around both. If the nearest is
+  // of another kind (its bounds are read from memory, say), an affine index does
+  // not depend on it: two that meet in one iteration of the affine loops do so
+  // in each of its own, and it carries the dependence.
+  if (Operation *nearest = nearestCommonLoop(source, destination);
+      !isIntraIteration && nearest && !isa<AffineForOp>(nearest)) {
+    bool inOrder = appearsBefore(source, destination);
+    FlatAffineValueConstraints constraints;
+    DependenceResult meets = checkMemrefAccessDependence(
+        inOrder ? src : dst, inOrder ? dst : src, numCommonLoops + 1,
+        &constraints, /*dependenceComponents=*/nullptr, false);
+    if (meets.value != DependenceResult::NoDependence)
+      results[nameAnalysis.getOperationName(destination)].emplace(
+          nameAnalysis.getOperationName(source), 1);
+  }
 
   if (!isIntraIteration && numCommonLoops < 1) {
     // llvm::errs() << "=======================================\n";
@@ -564,7 +591,8 @@ static void checkNonAffineAccessPair(Operation *source, Operation *destination,
   // to the same loop nest
   auto numCommonLoops = getNumCommonSurroundingLoops(*source, *destination);
 
-  if (!isIntraIteration && numCommonLoops < 1)
+  if (!isIntraIteration && numCommonLoops < 1 &&
+      !nearestCommonLoop(source, destination))
     return;
 
   // source->dump();
