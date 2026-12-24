@@ -589,6 +589,23 @@ CPSATFunctionModel::Region &CPSATLowering::captureRegion(
       }
       region.deps.push_back(d);
     }
+  // Accesses that their memory takes as one request start in one cycle: none
+  // after another.
+  DenseMap<Attribute, unsigned> firstOf;
+  for (Operation *op : problem.getOperations())
+    if (Attribute group = op->getAttr("loopschedule.together")) {
+      auto [first, isNew] = firstOf.try_emplace(group, index[op]);
+      if (isNew)
+        continue;
+      CPSATFunctionModel::Dependence d;
+      d.auxiliary = true;
+      d.latency = 0;
+      d.src = first->second;
+      d.dst = index[op];
+      region.deps.push_back(d);
+      std::swap(d.src, d.dst);
+      region.deps.push_back(d);
+    }
   llvm::MapVector<Problem::ResourceType, unsigned> rsrcIndex;
   for (Operation *op : problem.getOperations())
     if (auto rsrcs = problem.getLinkedResourceTypes(op))
