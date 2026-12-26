@@ -317,9 +317,26 @@ LogicalResult ChainingProblem::check() {
   return success();
 }
 
+SmallVector<std::pair<Operation *, Operation *>>
+ChainingProblem::getStartingTogether() {
+  SmallVector<std::pair<Operation *, Operation *>> pairs;
+  DenseMap<Attribute, Operation *> firstOf;
+  for (auto *op : getOperations())
+    if (auto group = getStartGroup(op)) {
+      auto [first, isNew] = firstOf.try_emplace(*group, op);
+      if (!isNew)
+        pairs.emplace_back(first->second, op);
+    }
+  return pairs;
+}
+
 LogicalResult ChainingProblem::verify() {
   if (failed(Problem::verify()))
     return failure();
+
+  for (auto [first, op] : getStartingTogether())
+    if (getStartTime(first) != getStartTime(op))
+      return op->emitError("Operation does not start with the first of its group");
 
   for (auto *op : getOperations())
     if (failed(verifyStartTimeInCycle(op)))

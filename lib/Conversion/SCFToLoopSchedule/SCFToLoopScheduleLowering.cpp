@@ -4266,6 +4266,13 @@ bool SCFToLoopScheduleLowering::raiseEarliestStart(ChainingProblem &problem,
   return true;
 }
 
+/// Accesses that their memory takes as one request start in one cycle.
+static void keepTogether(ChainingProblem &problem) {
+  for (Operation *op : problem.getOperations())
+    if (Attribute group = op->getAttr("loopschedule.together"))
+      problem.setStartGroup(op, group);
+}
+
 void SCFToLoopScheduleLowering::applyHeldDelays(ChainingProblem &problem,
                                                 const InputDelays &delays) {
   for (auto &[op, terms] : delays.ops) {
@@ -4303,6 +4310,7 @@ LogicalResult SCFToLoopScheduleLowering::simplexModulo(
     ChainingModuloProblem &problem, Operation *anchor,
     std::optional<int32_t> ii, const InputDelays &delays) {
   applyHeldDelays(problem, delays);
+  keepTogether(problem);
   if (failed(scheduleSimplex(problem, anchor, config.cycleTimeNs, ii)))
     return failure();
   // What depends on the schedule, by fixpoint: an op on a shared instance at
@@ -4401,6 +4409,7 @@ LogicalResult SCFToLoopScheduleLowering::simplexSequential(
     ChainingSharedOperatorsProblem &problem, Operation *anchor,
     const InputDelays &delays) {
   applyHeldDelays(problem, delays);
+  keepTogether(problem);
   if (failed(scheduleSimplex(problem, anchor, config.cycleTimeNs)))
     return failure();
   // The simplex only optimizes the anchor; complete the solution with the

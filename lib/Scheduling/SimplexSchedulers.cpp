@@ -160,6 +160,8 @@ protected:
   /// Allow subclasses to collect additional constraints that are not part of
   /// the input problem, but should be modeled in the linear problem.
   SmallVector<Problem::Dependence> additionalConstraints;
+  /// Pairs of operations that start in the same time step.
+  SmallVector<std::pair<Operation *, Operation *>> startingTogether;
 
   virtual Problem &getProblem() = 0;
   virtual LogicalResult checkLastOp();
@@ -539,6 +541,15 @@ void SimplexSchedulerBase::buildTableau() {
     basicVariables.push_back(var);
     ++var;
   }
+  // Neither starts after the other.
+  for (auto [a, b] : startingTogether)
+    for (auto [first, second] : {std::pair(a, b), std::pair(b, a)}) {
+      auto &consRowVec = addRow();
+      consRowVec[startTimeLocations[startTimeVariables[first]]] = 1;
+      consRowVec[startTimeLocations[startTimeVariables[second]]] = -1;
+      basicVariables.push_back(var);
+      ++var;
+    }
 
   // one row per objective + one row per dependence
   nRows = tableau.size();
@@ -1542,6 +1553,7 @@ void ChainingSimplexScheduler::fillAdditionalConstraintRow(
 }
 
 LogicalResult ChainingSimplexScheduler::schedule() {
+  startingTogether = prob.getStartingTogether();
   if (failed(checkLastOp()) || failed(computeChainBreakingDependences(
                                    prob, cycleTime, additionalConstraints)))
     return failure();
@@ -1584,6 +1596,7 @@ void ChainingSharedOperatorsSimplexScheduler::fillAdditionalConstraintRow(
 }
 
 LogicalResult ChainingSharedOperatorsSimplexScheduler::schedule() {
+  startingTogether = prob.getStartingTogether();
   if (failed(checkLastOp()) || failed(computeChainBreakingDependences(
                                    prob, cycleTime, additionalConstraints)))
     return failure();
@@ -1724,6 +1737,7 @@ void ChainingCyclicSimplexScheduler::fillAdditionalConstraintRow(
 }
 
 LogicalResult ChainingCyclicSimplexScheduler::schedule() {
+  startingTogether = prob.getStartingTogether();
   if (failed(checkLastOp()) || failed(computeChainBreakingDependences(
                                    prob, cycleTime, additionalConstraints)))
     return failure();
@@ -2087,6 +2101,7 @@ static DenseMap<Operation *, unsigned> recurrenceComponents(Problem &prob) {
 }
 
 LogicalResult ChainingModuloSimplexScheduler::schedule() {
+  startingTogether = prob.getStartingTogether();
   unsigned resMinII = computeResMinII();
   if (ii && *ii < (int32_t)resMinII) {
     LLVM_DEBUG(dbgs() << "Requested II = " << *ii

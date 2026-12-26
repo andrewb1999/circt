@@ -459,8 +459,18 @@ protected:
 private:
   OperatorTypeProperty<float> incomingDelay, outgoingDelay;
   OperationProperty<float> startTimeInCycle, earliestStartInCycle;
+  OperationProperty<Attribute> startGroup;
 
 public:
+  /// The operations of a group start in the same time step (at any time in it),
+  /// as those that a memory takes as one request do.
+  std::optional<Attribute> getStartGroup(Operation *op) {
+    return startGroup.lookup(op);
+  }
+  void setStartGroup(Operation *op, Attribute group) { startGroup[op] = group; }
+  /// Each operation of a group but the first, with the first.
+  SmallVector<std::pair<Operation *, Operation *>> getStartingTogether();
+
   /// The earliest \p op may start within its cycle: the logic between its
   /// inputs and the registers they come from that the dependence graph does
   /// not show (a hold's bypass, a select decided in the cycle). Unset: 0.
