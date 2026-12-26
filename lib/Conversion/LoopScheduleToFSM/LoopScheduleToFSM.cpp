@@ -709,6 +709,15 @@ struct LoopNode {
   }
 };
 
+/// The cycles of a static read of more than one, or none.
+static std::optional<unsigned> slowReadLatency(Operation *op) {
+  auto load = dyn_cast_or_null<HWLoadLoweringInterface>(op);
+  auto access = dyn_cast_or_null<LoadInterface>(op);
+  if (!load || !access || access.isDynamic() || load.getReadLatency() <= 1)
+    return std::nullopt;
+  return load.getReadLatency();
+}
+
 /// Compute the cycle latency of a defining op for pipelined hw lowering.
 /// Prefers an explicit `loopschedule.cycle_latency` attribute, falls back
 /// to the operator library's declared latency for ops tagged with
@@ -742,6 +751,9 @@ computeOpCycleLatency(Operation *def,
       unsigned lat = load.getLatency();
       return lat > 0 ? lat - 1 : 0;
     }
+  // So does a static read's port, whatever its latency.
+  if (std::optional<unsigned> latency = slowReadLatency(def))
+    return *latency - 1;
   if (isa<LoopScheduleLoadOp, LoopScheduleStoreOp, LoadInterface,
           StoreInterface>(def))
     return 0;
@@ -1650,6 +1662,10 @@ handleHWLoad(loopschedule::HWLoadLoweringInterface loadOp, OpBuilder &builder,
            << widths.size() << ")";
   bool contended =
       seqMux && seqMux->multi.contains({loadOp.getMemoryValue(), port});
+  if (contended && slowReadLatency(loadOp))
+    return loadOp->emitError("a static read takes one cycle where others are at "
+                             "its port, and not ")
+           << loadOp.getReadLatency();
   assert((!contended || rdEnGate) &&
          "contended-port load lowering requires the issue-cycle gate");
   pref.addrs->resize(widths.size());
@@ -1722,6 +1738,52 @@ handleHWLoad(loopschedule::HWLoadLoweringInterface loadOp, OpBuilder &builder,
     return success();
   }
   mapping.map(loadOp.getResult(), *pref.rdData);
+  return success();
+}
+
+/// A static read of two cycles in what stalls. The memory does not
+/// stall: it answers two cycles after it is asked, and its answer stays until the
+/// next one. As a pipeline stops there may be one more on its way, so the one
+/// that is there then is kept until it goes on. (A read of one cycle
+/// has its answer stay: none is asked for in a cycle that stalls.) `stalled` is
+/// `stall` a cycle later, and made for the pipeline's first such read.
+static Value keepWhileStalled(OpBuilder &b, Location loc, Value answer,
+                              Value stall, Value &stalled, Value clk, Value rst,
+                              const Twine &name, const Twine &prefix) {
+  if (!stalled)
+    stalled = seq::CompRegOp::create(
+        b, loc, stall, clk, rst,
+        hw::ConstantOp::create(b, loc, b.getI1Type(), 0),
+        b.getStringAttr(prefix + "_stalled"));
+  Value stops = comb::AndOp::create(b, loc, stall,
+                                    comb::createOrFoldNot(b, loc, stalled));
+  Value kept = seq::CompRegClockEnabledOp::create(
+      b, loc, answer, clk, stops, b.getStringAttr(name + "_kept"));
+  return comb::MuxOp::create(b, loc, stalled, kept, answer);
+}
+
+/// The same for one in a frame, of which another access at the RAM's port may ask
+/// a cycle later: if the frame has anything to wait for, which `notStall` says.
+static LogicalResult keepSlowRead(HWLoadLoweringInterface loadOp, OpBuilder &b,
+                                  IRMapping &mapping, Value notStall, Value clk,
+                                  Value rst, const Twine &name) {
+  if (!slowReadLatency(loadOp))
+    return success();
+  if (loadOp.getReadLatency() > 2)
+    return loadOp->emitError("a static read takes at most 2 cycles, and not ")
+           << loadOp.getReadLatency();
+  auto frame = loadOp->getParentOfType<LoopScheduleFrameOp>();
+  bool mayStall = false;
+  if (frame && notStall)
+    frame.walk([&](Operation *op) { mayStall |= isSeqDynAccess(op); });
+  if (!mayStall)
+    return success();
+  Location loc = loadOp->getLoc();
+  Value stalled;
+  mapping.map(loadOp.getResult(),
+              keepWhileStalled(b, loc, mapping.lookup(loadOp.getResult()),
+                               comb::createOrFoldNot(b, loc, notStall), stalled,
+                               clk, rst, name, name));
   return success();
 }
 
@@ -2752,8 +2814,12 @@ LogicalResult LoopScheduleToFSMPass::lowerAtBody(
                                pickGate(baseCycle), baseCycle, seqDyn, pred);
     if (auto storeOp = dyn_cast<HWStoreLoweringInterface>(inner))
       return handleHWStore(storeOp, builder, mapping, gate, memPorts, seqMux);
-    if (auto loadOp = dyn_cast<HWLoadLoweringInterface>(inner))
-      return handleHWLoad(loadOp, builder, mapping, memPorts, gate, seqMux);
+    if (auto loadOp = dyn_cast<HWLoadLoweringInterface>(inner)) {
+      if (failed(handleHWLoad(loadOp, builder, mapping, memPorts, gate, seqMux)))
+        return failure();
+      return keepSlowRead(loadOp, builder, mapping, opCE, clk, rst,
+                          "frame_read_" + Twine(frameHoldCounter++));
+    }
     // An op whose result is ready in the frame freezes only while the frame
     // stalls in its cycles, issue to ready, as Vitis gates a core's enable
     // by the states it is in flight: the whole frame's stall would put every
@@ -5026,7 +5092,7 @@ atResultResidualLatency(loopschedule::LoopScheduleAtOp atOp, unsigned resIdx,
       if (!srcAt)
         continue; // pre-frame value (frames contain only at ops)
       if (srcAt->getParentOp() != atOp->getParentOp() ||
-          (unsigned)srcAt.getOffset() + 1 != (unsigned)atOp.getOffset())
+          srcAt.getOffset() >= atOp.getOffset())
         return 1;
       auto srcYield = cast<loopschedule::LoopScheduleYieldOp>(
           srcAt.getBodyBlock().getTerminator());
@@ -5037,7 +5103,9 @@ atResultResidualLatency(loopschedule::LoopScheduleAtOp atOp, unsigned resIdx,
       auto load =
           producer ? dyn_cast<loopschedule::LoadInterface>(producer)
                    : loopschedule::LoadInterface();
-      if (!load || load.isDynamic())
+      if (!load || load.isDynamic() ||
+          (unsigned)srcAt.getOffset() + slowReadLatency(producer).value_or(1) !=
+              (unsigned)atOp.getOffset())
         return 1;
       sawLiveLoadLeaf = true;
       continue;
@@ -5184,6 +5252,16 @@ capturesLogic(Value atResult,
   return true;
 }
 
+/// The latency of the slow read whose answer an at result is, if it is one.
+static std::optional<unsigned> slowReadOf(Value atResult) {
+  auto at = cast<loopschedule::LoopScheduleAtOp>(atResult.getDefiningOp());
+  Operation *producer = producingOp(
+      at.getYieldOp().getOperand(cast<OpResult>(atResult).getResultNumber()));
+  if (!producer || !at->isAncestor(producer))
+    return std::nullopt;
+  return slowReadLatency(producer);
+}
+
 /// The cycles past at result `atResult`'s offset its capture latches in:
 /// an operator's result's latency (atResultInstanceLatency); 0 for a value
 /// computed from an earlier operator result in the cycle that is ready
@@ -5194,6 +5272,9 @@ atResultCaptureResidual(Value atResult,
                         analysis::OperatorLibraryAnalysis *operatorLibrary) {
   if (std::optional<unsigned> latency =
           atResultInstanceLatency(atResult, operatorLibrary))
+    return *latency;
+  // A slow read's answer: as it comes.
+  if (std::optional<unsigned> latency = slowReadOf(atResult))
     return *latency;
   if (readsInstanceResultAtReady(atResult, operatorLibrary))
     return 0;
@@ -6531,6 +6612,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
       unsigned lastLive = myOffset + 1;
       if (std::optional<unsigned> latency = instanceLatency(atResult))
         lastLive = myOffset + *latency;
+      else if (std::optional<unsigned> latency = slowReadOf(atResult))
+        lastLive = myOffset + *latency;
       else if (readsInstanceResultAtReady(atResult, operatorLibrary) ||
                capturesLogic(atResult, operatorLibrary))
         lastLive = myOffset;
@@ -6654,8 +6737,11 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
         if (auto loadOp = dyn_cast<loopschedule::HWLoadLoweringInterface>(op)) {
           if (seqMuxPtr)
             seqMuxPtr->cycle = atOffset;
-          return handleHWLoad(loadOp, hw, localMapping, framePorts, gate,
-                              seqMuxPtr);
+          if (failed(handleHWLoad(loadOp, hw, localMapping, framePorts, gate,
+                                  seqMuxPtr)))
+            return failure();
+          return keepSlowRead(loadOp, hw, localMapping, notStallSeq, clk, rst,
+                              "frame_read_" + Twine(frameHoldCounter++));
         }
         if (auto storeOp =
                 dyn_cast<loopschedule::HWStoreLoweringInterface>(op)) {
@@ -8595,6 +8681,19 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
   // ORs in `rawGate & !ready` so a posted request is never dropped by a
   // busy memory; the enable itself is gated `& ready` at the issue site.
   SmallVector<std::pair<Value, Value>> postedReadyStalls;
+  unsigned numSlowReads = 0;
+  Value stalled;
+  // Whether there is anything to wait for.
+  bool mayStall = !expectInfos.empty();
+  pipOp.walk([&](Operation *op) {
+    Value memory;
+    if (auto load = dyn_cast<HWLoadLoweringInterface>(op))
+      memory = load.getMemoryValue();
+    else if (auto store = dyn_cast<HWStoreLoweringInterface>(op))
+      memory = store.getMemoryValue();
+    auto it = memory ? memPorts.find(memory) : memPorts.end();
+    mayStall |= isSeqDynAccess(op) || (it != memPorts.end() && it->second.ready);
+  });
   // Per-expect combinational "may consume this cycle" levels, indexed
   // like expectInfos; null when the expect has no done to wait on.
   SmallVector<Value> expectValid(expectInfos.size());
@@ -9246,8 +9345,24 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
               postedReadyStalls.push_back({rawGate, ready});
             }
           }
-          return handleHWLoad(loadOp, hwBuilder, mapping,
-                                 perStagePorts[stageIdx], loadGate);
+          if (failed(handleHWLoad(loadOp, hwBuilder, mapping,
+                                  perStagePorts[stageIdx], loadGate)))
+            return failure();
+          if (slowReadLatency(loadOp)) {
+            if (loadOp.getReadLatency() > 2)
+              return loadOp->emitError("a static read in a pipeline takes at "
+                                       "most 2 cycles, and not ")
+                     << loadOp.getReadLatency();
+            ++numSlowReads;
+            if (mayStall)
+              mapping.map(loadOp.getResult(),
+                        keepWhileStalled(
+                            hwBuilder, loc, mapping.lookup(loadOp.getResult()),
+                            stall, stalled, clk, rst,
+                            namePrefix + "_read" + Twine(numSlowReads - 1),
+                            namePrefix));
+          }
+          return success();
         }
         // A shared operator's operands are selected by the stage's own
         // enable, stalls included: the stall cone (the dynamic ports'
@@ -10006,6 +10121,8 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
           comb::OrOp::create(hwBuilder, loc, stallVal, stallBits[i]);
   }
   stallBE.setValue(stallVal);
+  if (numSlowReads && !mayStall && !stallBits.empty())
+    return pipOp->emitError("stalls, and its reads of two cycles do not know");
 
   return success();
 }
@@ -12168,7 +12285,9 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
         // latched in the cycle it is ready, which the next frame may
         // already read it in: it bypasses the register then.
         bool afterFrame = false;
-        if (externalLoadResults.count(yOperand)) {
+        auto from = yOperand.getDefiningOp<LoopScheduleAtOp>();
+        std::optional<unsigned> slow = from ? slowReadOf(yOperand) : std::nullopt;
+        if (externalLoadResults.count(yOperand) && !slow) {
           // External BRAM read: the data arrives the state after the
           // address was presented, so delay the capture gate one cycle.
           if (!delayedEntryGate) {
@@ -12191,7 +12310,8 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
           unsigned ready =
               producer && at->isAncestor(producer)
                   ? (unsigned)at.getOffset() +
-                        computeOpCycleLatency(producer, operatorLibrary)
+                        slow.value_or(
+                            computeOpCycleLatency(producer, operatorLibrary))
                   : 0;
           for (unsigned c = lastCycle; c < ready; ++c) {
             Value falseVal =
