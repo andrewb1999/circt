@@ -2915,6 +2915,33 @@ static Operation *valueProducer(Value v) {
   return def;
 }
 
+/// Whether a static read's answer may go before its frame ends: a later read of
+/// the frame, at another port of the same memory, may take turns with it at one
+/// port of a RAM, which gives the last answer.
+static bool mayLoseAnswer(Operation *read) {
+  auto memoryOf = [](Operation *op) -> Value {
+    auto load = dyn_cast<HWLoadLoweringInterface>(op);
+    return load && !isSeqDynAccess(op) ? load.getMemoryValue() : Value();
+  };
+  Value port = memoryOf(read);
+  auto at = read->getParentOfType<LoopScheduleAtOp>();
+  if (!port || !port.getDefiningOp() || !at)
+    return false;
+  for (auto later : at->getBlock()->getOps<LoopScheduleAtOp>())
+    if (later.getOffset() > at.getOffset() &&
+        later
+            .walk([&](Operation *op) {
+              Value other = memoryOf(op);
+              return other && other != port &&
+                             other.getDefiningOp() == port.getDefiningOp()
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted())
+      return true;
+  return false;
+}
+
 LogicalResult LoopScheduleToFSMPass::lowerFrameBody(
     Block *frameBody, OpBuilder &builder, IRMapping &mapping,
     ArrayRef<Value> cycleGates,
@@ -2929,7 +2956,8 @@ LogicalResult LoopScheduleToFSMPass::lowerFrameBody(
   // this one has issued. Such a result -- and anything computed from it in
   // the cycle it is read directly -- is captured in the cycle it is ready
   // (issue + latency for the instance's own result) and read from that
-  // register by every consumer in a later cycle, including the frame's own
+  // register by every consumer in a later cycle (so is a read's answer that
+  // another read may take the place of), including the frame's own
   // results when it is ready before the frame's last cycle; a consumer in
   // the ready cycle itself reads it directly (the schedule chained it
   // there). Unread captures fold away.
@@ -2987,6 +3015,8 @@ LogicalResult LoopScheduleToFSMPass::lowerFrameBody(
     Operation *def = valueProducer(v);
     if (def && !isMemoryAccess(def))
       ready += computeValueCycleLatency(v, operatorLibrary);
+    else if (def && atOp->isAncestor(def) && mayLoseAnswer(def))
+      ready += slowReadLatency(def).value_or(1);
     if (ready == issue && !readsUnheld(v, atOp, issue) &&
         !capturesLogic(res, operatorLibrary))
       return std::nullopt;
