@@ -486,13 +486,35 @@ static void checkAffineAccessPair(Operation *source, Operation *destination,
     for (Operation *loop = outerComps.back().op; loop && loop != carrier;
          loop = parentLoop(loop))
       below.push_back(loop);
+    // The bounds are rational ones. Of an index with a remainder or a quotient
+    // (`(16 * i + j) mod 8`) the least distance may well be larger: the first one
+    // that there are iterations for.
+    FlatAffineValueConstraints whole;
+    (void)checkMemrefAccessDependence(src, dst, outer, &whole,
+                                      /*dependenceComponents=*/nullptr, false);
+    unsigned numSrcDims = affine::getNestingDepth(src.opInst);
+    auto tighten = [&](unsigned level, int64_t least) {
+      constexpr unsigned most = 64;
+      for (unsigned i = 0; i < most && whole.getNumLocalVars(); ++i, ++least) {
+        FlatAffineValueConstraints at(whole);
+        SmallVector<int64_t> eq(at.getNumCols(), 0);
+        eq[level] = -1;
+        eq[numSrcDims + level] = 1;
+        eq.back() = -least;
+        at.addEquality(eq);
+        if (!at.isIntegerEmpty())
+          break;
+      }
+      return least;
+    };
     SmallVector<int64_t> inner;
     for (Operation *loop : llvm::reverse(below)) {
       const auto *comp = llvm::find_if(
           outerComps, [&](const DependenceComponent &c) { return c.op == loop; });
       // Unbounded below (or unknown): INT64_MIN.
       inner.push_back(comp != outerComps.end() && comp->lb
-                          ? *comp->lb
+                              && *comp->lb != std::numeric_limits<int64_t>::min()
+                          ? tighten(comp - outerComps.begin(), *comp->lb)
                           : std::numeric_limits<int64_t>::min());
     }
     results[nameAnalysis.getOperationName(destination)].emplace(
