@@ -2109,14 +2109,16 @@ LogicalResult ChainingModuloSimplexScheduler::schedule() {
     return failure();
   }
   parameterS = 0;
-  parameterT = ii ? std::max<int32_t>(*ii, 1)
-                  : std::max(resMinII + iiIncrement, 1u);
+  // An II that nobody asked for is one that keeps the cycle time.
+  parameterT =
+      ii ? std::max<int32_t>(*ii, 1)
+         : std::max(std::max(resMinII, recurrenceChainsII) + iiIncrement, 1u);
 
-  // Below the II its recurrences need with every chain longer than the
-  // cycle time broken, the II takes precedence (Vitis HLS's rule): a chain
-  // on a recurrence stays whole and misses the cycle time instead.
+  // A requested II takes precedence: below the one its recurrences need with
+  // every chain longer than the cycle time broken, a chain on a recurrence
+  // stays whole and misses the cycle time instead.
   DenseMap<Operation *, unsigned> recurrence;
-  if (parameterT < (int)recurrenceChainsII)
+  if (ii && parameterT < (int)recurrenceChainsII)
     recurrence = recurrenceComponents(prob);
   auto onOneRecurrence = [&](Operation *origin, Operation *op) {
     auto o = recurrence.find(origin), d = recurrence.find(op);
@@ -2254,9 +2256,8 @@ LogicalResult scheduling::scheduleSimplex(ChainingModuloProblem &prob,
                                           Operation *lastOp, float cycleTime,
                                           std::optional<int32_t> ii) {
   // The II the recurrences need with every chain longer than the cycle time
-  // broken: the cyclic problem's optimum, resources aside. Timing does not
-  // raise the II past what the recurrences' latencies need; resources and
-  // those latencies do (see ChainingModuloSimplexScheduler::schedule).
+  // broken: the cyclic problem's optimum, resources aside. The least there is,
+  // unless one is requested (see ChainingModuloSimplexScheduler::schedule).
   unsigned recurrenceChainsII = 0;
   {
     ChainingCyclicSimplexScheduler cyclic(prob, lastOp, cycleTime);
@@ -2276,9 +2277,22 @@ LogicalResult scheduling::scheduleSimplex(ChainingModuloProblem &prob,
     if (succeeded(simplex.schedule()))
       return success();
     // A user-requested exact II leaves no room to retry.
-    if (ii.has_value())
-      return prob.getContainingOp()->emitError()
-             << "cannot schedule at the requested II = " << *ii;
+    if (ii.has_value()) {
+      InFlightDiagnostic error = prob.getContainingOp()->emitError()
+                                 << "cannot schedule at the requested II = "
+                                 << *ii;
+      // The first one that there is a schedule for.
+      for (int32_t larger = *ii + 1; larger < *ii + (int32_t)kMaxAttempts;
+           ++larger) {
+        ChainingModuloSimplexScheduler other(prob, lastOp, cycleTime, larger);
+        other.recurrenceChainsII = recurrenceChainsII;
+        if (succeeded(other.schedule())) {
+          error << ", but at " << larger;
+          break;
+        }
+      }
+      return error;
+    }
   }
   return prob.getContainingOp()->emitError()
          << "modulo scheduling failed to find a feasible II after "

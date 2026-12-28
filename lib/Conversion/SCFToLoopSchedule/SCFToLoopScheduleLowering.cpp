@@ -1156,7 +1156,8 @@ static LogicalResult checkSequentialCondition(scf::WhileOp loop, Value cond) {
 } // namespace circt
 
 
-static void warnPastCycleTime(ChainingModuloProblem &problem, float cycleTime);
+static void warnPastCycleTime(ChainingModuloProblem &problem, float cycleTime,
+                              bool isRequested);
 static void stampChainSlack(
     ChainingProblem &problem, float cycleTime,
     llvm::function_ref<unsigned(Problem::Dependence)> distance);
@@ -1516,7 +1517,7 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
           std::to_string(*requestedII) + ", minimum II is " +
           std::to_string(problem.getInitiationInterval().value()));
     }
-    warnPastCycleTime(problem, cycleTime);
+    warnPastCycleTime(problem, cycleTime, requestedII.has_value());
     if (config.recordChainSlack)
       stampChainSlack(problem, cycleTime, [&](Problem::Dependence dep) {
         return problem.getDistance(dep).value_or(0);
@@ -2064,7 +2065,8 @@ static void stampChainSlack(
 /// whole past the cycle time rather than raise the II. (An operator slower
 /// than the cycle on its own is clamped to it, with a warning, where its
 /// delays are set.)
-static void warnPastCycleTime(ChainingModuloProblem &problem, float cycleTime) {
+static void warnPastCycleTime(ChainingModuloProblem &problem, float cycleTime,
+                              bool isRequested) {
   Operation *worst = nullptr;
   float worstEnd = cycleTime + 1e-3f;
   for (auto *op : problem.getOperations()) {
@@ -2089,7 +2091,10 @@ static void warnPastCycleTime(ChainingModuloProblem &problem, float cycleTime) {
       << "the pipelined schedule (II = " << *problem.getInitiationInterval()
       << ") misses the clock here: this ends "
       << llvm::format("%.3f", worstEnd) << " ns into its cycle, past the "
-      << llvm::format("%.3f", cycleTime) << " ns budget";
+      << llvm::format("%.3f", cycleTime) << " ns budget"
+      << (isRequested ? "; the II was asked for, and without it would be one "
+                        "that meets the clock"
+                      : "");
   worst->emitWarning(msg);
 }
 
@@ -2145,7 +2150,7 @@ LogicalResult SCFToLoopScheduleLowering::solveChainingModuloProblem(
         ", minimum II is " +
         std::to_string(problem.getInitiationInterval().value()));
   }
-  warnPastCycleTime(problem, cycleTime);
+  warnPastCycleTime(problem, cycleTime, ii.has_value());
   if (config.recordChainSlack)
     stampChainSlack(problem, cycleTime, [&](Problem::Dependence dep) {
       return problem.getDistance(dep).value_or(0);
