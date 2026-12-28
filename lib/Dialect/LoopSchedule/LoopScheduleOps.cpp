@@ -1887,6 +1887,12 @@ LogicalResult LoopScheduleAwaitOp::verify() {
   if ((*this)->getParentRegion() != &frame.getAwaitRegion())
     return emitOpError(
         "loopschedule.await must appear in a frame's await region");
+  if (auto from = getFrom())
+    if (from->size() != getNumResults() ||
+        llvm::any_of(*from, [](int64_t i) { return i < 0; }))
+      return emitOpError("has ")
+             << getNumResults() << " results, and says of " << from->size()
+             << " where they are from";
   return success();
 }
 

@@ -3566,11 +3566,16 @@ LogicalResult SCFToLoopScheduleLowering::lowerSchedule(ScheduleStrategy &S,
           continue;
         auto &pl = pendingLaunches[ps.pendingIdx];
         SmallVector<Type> forwardTypes;
-        for (auto &fwd : ps.forwards)
+        SmallVector<int64_t> from;
+        for (auto &fwd : ps.forwards) {
+          from.push_back(fwd.first);
           forwardTypes.push_back(fwd.second.getType());
+        }
         auto awaitOp = builder.create<LoopScheduleAwaitOp>(
             pl.currentHandle.getLoc(), forwardTypes,
-            ValueRange{pl.currentHandle});
+            ValueRange{pl.currentHandle},
+            from.empty() ? DenseI64ArrayAttr()
+                         : builder.getDenseI64ArrayAttr(from));
         if (!ps.forwards.empty()) {
           ServicedForwardInfo sfi;
           sfi.serviceIdx = si;
@@ -4102,15 +4107,18 @@ LogicalResult SCFToLoopScheduleLowering::createFuncLoopSchedule(FuncOp &funcOp,
         for (auto [pi, pl] : llvm::enumerate(pendingLaunches)) {
           SmallVector<Type> awaitRetTypes;
           SmallVector<const ReturnForward *> forwardsForThis;
+          SmallVector<int64_t> from;
           for (auto &rf : returnForwards) {
             if (rf.pendingIdx == pi) {
+              from.push_back(pl.forwards[rf.forwardIdx].first);
               awaitRetTypes.push_back(rf.resultType);
               forwardsForThis.push_back(&rf);
             }
           }
           auto awaitOp = b.create<LoopScheduleAwaitOp>(
               pl.currentHandle.getLoc(), awaitRetTypes,
-              ValueRange{pl.currentHandle});
+              ValueRange{pl.currentHandle},
+              from.empty() ? DenseI64ArrayAttr() : b.getDenseI64ArrayAttr(from));
           for (auto [i, rf] : llvm::enumerate(forwardsForThis)) {
             (void)rf;
             awaitYieldOperands.push_back(awaitOp.getResult(i));

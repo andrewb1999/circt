@@ -3013,10 +3013,14 @@ LogicalResult LoopScheduleToFSMPass::lowerFrameBody(
                         unsigned issue) -> std::optional<unsigned> {
     unsigned ready = issue;
     Operation *def = valueProducer(v);
-    if (def && !isMemoryAccess(def))
+    if (def && !isMemoryAccess(def)) {
       ready += computeValueCycleLatency(v, operatorLibrary);
-    else if (def && atOp->isAncestor(def) && mayLoseAnswer(def))
+    } else if (def && atOp->isAncestor(def) && !isSeqDynAccess(def)) {
+      // A read's answer, whatever the condition that it may be under comes from.
+      if (!mayLoseAnswer(def))
+        return std::nullopt;
       ready += slowReadLatency(def).value_or(1);
+    }
     if (ready == issue && !readsUnheld(v, atOp, issue) &&
         !capturesLogic(res, operatorLibrary))
       return std::nullopt;
@@ -4999,6 +5003,42 @@ static unsigned firstIterArgUseOffset(loopschedule::LoopSchedulePipelineOp pipOp
   return firstUse;
 }
 
+/// The stages that read iter-arg `argIdx`; stage 0 for a use outside of any. Its
+/// own update is no reader.
+static SmallVector<unsigned>
+iterArgReadStages(loopschedule::LoopSchedulePipelineOp pipOp, unsigned argIdx) {
+  SmallVector<unsigned> stages;
+  for (OpOperand &use : pipOp.getStagesBlock().getArgument(argIdx).getUses()) {
+    auto update = dyn_cast<LoopScheduleIterArgUpdateOp>(use.getOwner());
+    if (update && &use == &update.getIterArgMutable())
+      continue;
+    auto at = use.getOwner()->getParentOfType<LoopScheduleAtOp>();
+    stages.push_back(at && pipOp->isAncestor(at) ? at.getOffset() : 0);
+  }
+  return stages;
+}
+
+/// Whether a static read of a pipeline shares its memory with another one there,
+/// which may ask at the same port, or at one that has turns at the same RAM's.
+static bool sharesMemory(Operation *read, LoopSchedulePipelineOp pipOp) {
+  auto memoryOf = [](Operation *op) -> std::pair<Value, Operation *> {
+    auto load = dyn_cast<HWLoadLoweringInterface>(op);
+    if (!load || isSeqDynAccess(op))
+      return {};
+    return {load.getMemoryValue(), load.getMemoryValue().getDefiningOp()};
+  };
+  auto [port, memory] = memoryOf(read);
+  return pipOp
+      .walk([&, port = port, memory = memory](Operation *op) {
+        auto [otherPort, other] = memoryOf(op);
+        return op != read && otherPort &&
+                       (otherPort == port || (memory && other == memory))
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 /// The latency of the operator instances an `at` result is computed from
 /// (the deepest, through comb ops of the same `at`), or none when it comes
 /// from no instance: such a result is only valid that many cycles after the
@@ -6977,7 +7017,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
               childVals.push_back(v);
             }
         }
-        // Child values may include iter-arg passthrough results that the
+        // The await says which of them its results are. One that does not:
+        // child values may include iter-arg passthrough results that the
         // downstream consumer doesn't want (e.g. a pipeline with
         // `results(counter_next, accumulator)` is followed by
         // `await … -> i32` that only picks up the accumulator). Right-align
@@ -6987,8 +7028,10 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
                                ? childVals.size() - awaitOp.getNumResults()
                                : 0;
         for (auto [idx, res] : llvm::enumerate(awaitOp.getResults())) {
-          if (offset + idx < childVals.size())
-            localMapping.map(res, childVals[offset + idx]);
+          unsigned which =
+              awaitOp.getFrom() ? (*awaitOp.getFrom())[idx] : offset + idx;
+          if (which < childVals.size())
+            localMapping.map(res, childVals[which]);
         }
       }
     }
@@ -9691,6 +9734,20 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
   // The iter-args' captures, written in the expect's stage as a stage
   // register is in its own.
   DenseMap<Value, Value> dynLoadHolds;
+  // And those of operators' results, with the stage they are written in.
+  DenseMap<Value, std::pair<Value, unsigned>> operatorHolds;
+  // Whether an iteration is in stage `s`, or that many cycles on if there are
+  // fewer stages.
+  SmallVector<Value> occupied(stageCE.begin(), stageCE.end());
+  auto occupiedAt = [&](unsigned s) {
+    while (occupied.size() <= s)
+      occupied.push_back(seq::CompRegClockEnabledOp::create(
+          hwBuilder, loc, occupied.back(), clk, notStall, rst, falseConst,
+          hwBuilder.getStringAttr((namePrefix + "_past_stage_" +
+                                   std::to_string(occupied.size()))
+                                      .str())));
+    return occupied[s];
+  };
 
   auto pipIterArgUpdates = loopschedule::getIterArgUpdatesInOrder(pipOp);
 
@@ -9760,6 +9817,55 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
         info.feedback = hold;
         info.feedbackStage = stage;
       }
+      // An operator's output is its result in the cycle that is ready, and then
+      // that of whatever its inputs show. The next iteration reads it there if it
+      // comes for it in that very cycle. With an II longer than that (its memory
+      // ports', or one asked for) it comes later, and takes it from a register.
+      // So does it with what a memory gave, if that has given anything since.
+      if (auto result = dyn_cast<OpResult>(termVal))
+        if (auto stage = dyn_cast<LoopScheduleAtOp>(result.getOwner())) {
+          Value yielded = stage.getYieldOp().getOperand(result.getResultNumber());
+          Operation *def = producingOp(yielded);
+          bool isRead = isa_and_nonnull<LoadInterface, LoopScheduleLoadOp>(def);
+          unsigned latency = 0;
+          if (def && !isRead)
+            latency = stageValueCycleLatency(yielded, stage, operatorLibrary);
+          else if (def && stage->isAncestor(def) && !isSeqDynAccess(def))
+            latency = slowReadLatency(def).value_or(1);
+          unsigned ready = info.feedbackStage + latency;
+          SmallVector<unsigned> reads = iterArgReadStages(pipOp, i);
+          unsigned ii = pipOp.getII();
+          bool isLater = llvm::any_of(
+                   reads, [&](unsigned r) { return r + ii > ready; }),
+               isAtReady = llvm::any_of(
+                   reads, [&](unsigned r) { return r + ii <= ready; });
+          if (isRead && latency > 0 && !sharesMemory(def, pipOp))
+            isLater = llvm::any_of(reads, [&](unsigned r) { return r >= ready; });
+          if (latency > 0 && isLater) {
+            Value live = info.feedback;
+            auto &[hold, stageOfHold] = operatorHolds[termVal];
+            if (!hold) {
+              Value enable = ready < stages.size()
+                                 ? gatedStageCE[ready]
+                                 : (Value)comb::AndOp::create(
+                                       hwBuilder, loc, occupiedAt(ready),
+                                       notStall);
+              hold = seq::CompRegClockEnabledOp::create(
+                  hwBuilder, loc, live, clk, enable, rst,
+                  createZeroConstant(hwBuilder, loc, live.getType()),
+                  hwBuilder.getStringAttr((namePrefix + "_carried_" +
+                                           std::to_string(operatorHolds.size() - 1))
+                                              .str()));
+            }
+            info.feedback =
+                isAtReady ? comb::MuxOp::create(hwBuilder, loc,
+                                                occupiedAt(ready), live, hold)
+                                .getResult()
+                          : hold;
+            if (!isAtReady && ready < stages.size())
+              info.feedbackStage = ready;
+          }
+        }
 
       unsigned firstUse = firstIterArgUseOffset(pipOp, i);
       info.d = condConeArgs.contains(i) ? 0u
@@ -9946,6 +10052,12 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
         readyAt = (llvm::find(stages, stageOp) - stages.begin()) + latency;
       else if (auto held = dynLoadValue(termResult))
         readyAt = held->second;
+      // Or a read's, whose memory may give another answer before the loop ends.
+      else if (def && stageOp->isAncestor(def) && !isSeqDynAccess(def) &&
+               isa<LoadInterface, LoopScheduleLoadOp>(def) &&
+               sharesMemory(def, pipOp))
+        readyAt = (llvm::find(stages, stageOp) - stages.begin()) +
+                  slowReadLatency(def).value_or(1);
       if (readyAt) {
         Value latch = comb::AndOp::create(hwBuilder, loc, liveAt(*readyAt),
                                           notStall);
@@ -11388,8 +11500,10 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
                                ? childVals.size() - awaitOp.getNumResults()
                                : 0;
         for (auto [idx, res] : llvm::enumerate(awaitOp.getResults())) {
-          if (offset + idx < childVals.size())
-            mapping.map(res, childVals[offset + idx]);
+          unsigned which =
+              awaitOp.getFrom() ? (*awaitOp.getFrom())[idx] : offset + idx;
+          if (which < childVals.size())
+            mapping.map(res, childVals[which]);
         }
       }
     }

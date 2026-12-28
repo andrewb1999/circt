@@ -883,11 +883,15 @@ def LoopScheduleAwaitOp : LoopScheduleOp<"await",
     await region as a whole is a barrier: the frame body does not start
     until every await in the region has completed.
 
+    `from` says which of the children's results, all of them counted in order,
+    each of the values is. Without it they are the last ones.
+
     `loopschedule.await` may appear only inside a frame's await region
     (the first region of a `loopschedule.frame`). The verifier enforces this.
   }];
 
-  let arguments = (ins Variadic<HandleType>:$handles);
+  let arguments = (ins Variadic<HandleType>:$handles,
+                       OptionalAttr<DenseI64ArrayAttr>:$from);
   let results = (outs Variadic<AnyType>:$results);
 
   let hasCustomAssemblyFormat = 1;
