@@ -42,9 +42,7 @@ NameAnalysis::NameAnalysis(Operation *op) {
 }
 
 Operation *NameAnalysis::getOperationFromName(StringRef name) {
-  auto *op = nameToOperationMap.lookup(name);
-  assert(op != nullptr);
-  return op;
+  return nameToOperationMap.lookup(name);
 }
 
 StringRef NameAnalysis::getOperationName(Operation *op) {

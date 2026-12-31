@@ -6986,7 +6986,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
   // same-edge consumer reads the advance-edge value), then remapped to
   // their registers for every later frame. Flushed per frame iteration.
   SmallVector<std::pair<Value, Value>> pendingResultRemaps;
-  // Register -> advance-edge comb alias for every embedded child result.
+  // Register -> advance-edge comb alias for the embedded child results of the
+  // last frame with states.
   // Consumers that resolve through the await/handle chain end at the
   // REGISTER; a consumer sampling on the child's own exit edge (the
   // enclosing iter-arg feedback) must substitute the alias.
@@ -7130,9 +7131,13 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
           for (auto [r, reg] :
                llvm::zip(childSeqOp.getResults(), childResultVals))
             pendingResultRemaps.push_back({r, reg});
-          for (auto [reg, comb] :
-               llvm::zip(childResultVals, childResultCombs))
-            childResultCombAlias[reg] = comb;
+          // Only a child whose exit is this level's advance: with a frame's
+          // states between them the register has the value by then, and the
+          // wire is past it.
+          if (frameIdx == lastStateFrame)
+            for (auto [reg, comb] :
+                 llvm::zip(childResultVals, childResultCombs))
+              childResultCombAlias[reg] = comb;
 
           if (auto launchAt = launchOp->getParentOfType<LoopScheduleAtOp>()) {
             auto atYield = launchAt.getYieldOp();
@@ -7778,7 +7783,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
           return f;
         }
         if (auto ownerFrame =
-                dyn_cast<LoopScheduleFrameOp>(owner->getParentOp())) {
+                dyn_cast<LoopScheduleFrameOp>(owner->getParentOp());
+            ownerFrame && seqOp->isAncestor(ownerFrame)) {
           Value r = resolveNext(
               ownerFrame.getAwaitYield().getOperands()[barg.getArgNumber()]);
           condNextMapping.map(v, r);
@@ -7922,7 +7928,8 @@ LogicalResult LoopScheduleToFSMPass::lowerLoopLevelBody(
             return f;
           }
           if (auto ownerFrame =
-                  dyn_cast<LoopScheduleFrameOp>(owner->getParentOp())) {
+                  dyn_cast<LoopScheduleFrameOp>(owner->getParentOp());
+              ownerFrame && seqOp->isAncestor(ownerFrame)) {
             Value r = resolver(
                 ownerFrame.getAwaitYield().getOperands()[barg.getArgNumber()]);
             if (r)
@@ -9943,9 +9950,16 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
     }
     assert(!preArm && "pre-arm is all-or-nothing; fallback paths are "
                       "launch-edge-timed and would be read early");
+    // The init stays until the first iteration has read it, which is past
+    // the update's stage where a multi-cycle operator makes the new value.
+    // (The next iteration reads that one, so after all of these.)
+    unsigned lastInitStage = info.feedbackStage;
+    SmallVector<unsigned> reads = iterArgReadStages(pipOp, i);
+    for (unsigned s = lastInitStage + 1; s < stages.size(); ++s)
+      if (llvm::is_contained(reads, stages[s].getOffset()))
+        lastInitStage = s;
     Value muxed = comb::MuxOp::create(
-        hwBuilder, loc, getFirstIter(info.feedbackStage), info.init,
-        info.feedback);
+        hwBuilder, loc, getFirstIter(lastInitStage), info.init, info.feedback);
     iterArgBackedges[i].setValue(muxed);
   }
 
@@ -10052,10 +10066,10 @@ LogicalResult LoopScheduleToFSMPass::lowerPipelineChild(
         readyAt = (llvm::find(stages, stageOp) - stages.begin()) + latency;
       else if (auto held = dynLoadValue(termResult))
         readyAt = held->second;
-      // Or a read's, whose memory may give another answer before the loop ends.
+      // Or a read's, whose memory may give another answer before the loop
+      // ends, or to what runs after it, before the result is used.
       else if (def && stageOp->isAncestor(def) && !isSeqDynAccess(def) &&
-               isa<LoadInterface, LoopScheduleLoadOp>(def) &&
-               sharesMemory(def, pipOp))
+               isa<LoadInterface, LoopScheduleLoadOp>(def))
         readyAt = (llvm::find(stages, stageOp) - stages.begin()) +
                   slowReadLatency(def).value_or(1);
       if (readyAt) {
@@ -11142,6 +11156,41 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
     }
   }
 
+  // The cycles a frame that launches must last for its own results that later
+  // frames read, a multi-cycle operator's beside the launch: the child may be
+  // done sooner. Zero when it cannot be (a loop of as many iterations).
+  auto cyclesToHold = [&](unsigned ei) -> unsigned {
+    FrameChild &entry = entries[ei];
+    if (entry.kind < 0)
+      return 0;
+    LoopScheduleFrameOp frame = topFrames[entry.frameIdx];
+    unsigned ready = 0;
+    for (auto [result, yielded] :
+         llvm::zip(frame.getResults(),
+                   frame.getBodyBlock().getTerminator()->getOperands())) {
+      auto at = yielded.getDefiningOp<LoopScheduleAtOp>();
+      if (isHandleType(result.getType()) || !at ||
+          !loopScheduleValueConsumed(result))
+        continue;
+      Operation *producer = valueProducer(at.getYieldOp().getOperand(
+          cast<OpResult>(yielded).getResultNumber()));
+      if (producer && at->isAncestor(producer))
+        ready = std::max(ready,
+                         (unsigned)at.getOffset() +
+                             computeOpCycleLatency(producer, operatorLibrary));
+    }
+    // The launching cycle, and one at least to wait in; a loop's iterations
+    // take a cycle each.
+    unsigned lasts = entry.kind == 0 ? 1 : 2;
+    std::optional<uint64_t> trips;
+    if (entry.kind == 0)
+      trips = entry.seqOp.getTripCount();
+    else if (entry.kind == 1)
+      trips = entry.pipOp.getTripCount();
+    lasts = std::max<uint64_t>(lasts, trips.value_or(0));
+    return ready > lasts ? ready : 0;
+  };
+
   // --- Loop trees and inline plans for sequential entries ---
   // Prefixes are pre-assigned in entry order so kinds 0 and 1 keep the
   // historical loop<N> numbering whichever path lowers them.
@@ -11161,17 +11210,18 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
     buildLoopTree(entries[ei].seqOp, entryNodes[ei], entryPrefix[ei],
                   innerCounter);
     // A sequential entry embeds into the function machine when it is
-    // solo in its group (one machine cannot be in two states) and not
-    // explicitly outlined.
+    // solo in its group (one machine cannot be in two states), its frame
+    // waits for nothing else, and it is not explicitly outlined.
     bool soloGroup = llvm::count(entryGroups, entryGroups[ei]) == 1;
     bool forced = entries[ei].seqOp->getParentOfType<
                       loopschedule::LoopScheduleOutlineOp>() != nullptr;
-    if (!soloGroup || forced) {
+    if (!soloGroup || forced || cyclesToHold(ei)) {
       ++numAutoOutlined;
       LLVM_DEBUG(llvm::dbgs()
                  << "[unified-fsm] outlining " << entryPrefix[ei] << ": "
                  << (forced ? "explicit loopschedule.outline"
-                            : "concurrent siblings in one group")
+                     : soloGroup ? "its frame has slower results"
+                                 : "concurrent siblings in one group")
                  << "\n");
       continue;
     }
@@ -11238,11 +11288,18 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
         for (unsigned k = i; k < j; ++k)
           if (childIndexForEntry[k] >= 0)
             soloEi = (int)k;
+      unsigned hold = 0;
+      for (unsigned k = i; k < j; ++k)
+        hold = std::max(hold, cyclesToHold(k));
+      // (Concurrent siblings are done with the longest of them.)
+      for (unsigned k = i; k < j && hold; ++k)
+        if (entries[k].kind >= 0 && !cyclesToHold(k))
+          hold = 0;
       if (cis.size() == 1 && soloEi >= 0 && entryPlans[soloEi]) {
         // no machine input: the embedded states ARE the wait
-      } else if (cis.size() == 1) {
+      } else if (cis.size() == 1 && !hold) {
         fsmInputs.push_back(Value(childDoneBEs[cis[0]]));
-      } else if (cis.size() > 1) {
+      } else if (!cis.empty()) {
         auto startBE = bb.get(i1);
         Value notStart =
             comb::createOrFoldNot(builder, loc, Value(startBE));
@@ -11264,6 +11321,25 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
                          ? comb::AndOp::create(builder, loc, combined, term)
                                .getResult()
                          : term;
+        }
+        if (hold) {
+          // Left at the end of cycle `hold - 1` at the soonest (the start is
+          // cycle 0): the next frame reads in cycle `hold`.
+          Value passed = Value(startBE);
+          auto delay = [&](Value v, const Twine &suffix) -> Value {
+            return seq::CompRegOp::create(
+                builder, loc, v, clk, rst, falseC,
+                builder.getStringAttr("frame" + Twine(frameIdx) + suffix));
+          };
+          for (unsigned c = 1; c < hold; ++c)
+            passed = delay(passed, "_results_d" + Twine(c));
+          Backedge readyBE = bb.get(i1);
+          Value ready =
+              comb::OrOp::create(builder, loc, Value(readyBE), passed);
+          readyBE.setValue(
+              delay(comb::AndOp::create(builder, loc, ready, notStart),
+                    "_results_ready"));
+          combined = comb::AndOp::create(builder, loc, combined, ready);
         }
         fsmInputs.push_back(combined);
         groupDoneWirings.push_back({startBE, cis[0]});

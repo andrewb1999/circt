@@ -56,6 +56,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -346,8 +347,8 @@ static LogicalResult wrapDynamicOpsInPipeline(LoopSchedulePipelineOp pipeline,
       // the done arrives, however late — so clamp to the last existing stage.
       // If no later stage exists at all (a true last-stage store), leave it
       // unwrapped (fire-and-forget) rather than dangling its launch handle;
-      // function-level control waits fence it. (Single-result loads always
-      // have a later use, so their completion stage exists.)
+      // function-level control waits fence it. (A load's completion stage
+      // was made with the pipeline.)
       if (op.getNumResults() == 0) {
         while (lat > 0 && !stageOffsets.count(offset + lat))
           --lat;
@@ -1073,29 +1074,39 @@ static Value inlineBeforeBodyOps(scf::WhileOp loop) {
 }
 
 /// Whether a reader of the iter arg that `loop`'s yield operand `idx` updates
-/// consumes `producer`'s result, directly or through other ops of the body.
+/// has to come after `producer`: through values, the predicates ops run under,
+/// or the order of memory accesses.
 static bool readsItsUpdate(scf::WhileOp loop, unsigned idx,
-                           Operation *producer) {
+                           Operation *producer,
+                           const PredicateMap &predicateMap,
+                           LoopScheduleDependenceAnalysis &dependences) {
   Block *body = loop.getAfterBody();
-  Operation *terminator = body->getTerminator();
   llvm::SmallPtrSet<Operation *, 8> readers;
   for (Operation *user : loop.getAfterArguments()[idx].getUsers())
     if (Operation *top = body->findAncestorOpInBlock(*user))
-      if (top != terminator)
-        readers.insert(top);
+      readers.insert(top);
 
-  llvm::SmallPtrSet<Operation *, 16> seen;
-  SmallVector<Value> worklist(producer->getResults());
-  while (!worklist.empty()) {
-    Value v = worklist.pop_back_val();
-    for (Operation *user : v.getUsers()) {
-      Operation *top = body->findAncestorOpInBlock(*user);
-      if (!top || top == terminator || !seen.insert(top).second)
-        continue;
-      if (readers.contains(top))
-        return true;
-      llvm::append_range(worklist, top->getResults());
-    }
+  llvm::SmallPtrSet<Operation *, 16> after{producer};
+  auto isAfter = [&](Operation *op) {
+    Operation *top = op ? body->findAncestorOpInBlock(*op) : nullptr;
+    return top && after.contains(top);
+  };
+  for (Operation &op : llvm::make_range(std::next(producer->getIterator()),
+                                        body->getTerminator()->getIterator())) {
+    bool follows = false;
+    op.walk([&](Operation *inner) {
+      for (Value operand : inner->getOperands())
+        follows |= isAfter(operand.getDefiningOp());
+      if (Value predicate = predicateMap.lookup(inner))
+        follows |= isAfter(predicate.getDefiningOp());
+      for (auto &dependence : dependences.getDependencies(inner))
+        follows |= dependence.distance == 0 && isAfter(dependence.source);
+    });
+    if (!follows)
+      continue;
+    if (readers.contains(&op))
+      return true;
+    after.insert(&op);
   }
   return false;
 }
@@ -1199,6 +1210,54 @@ LogicalResult SCFToLoopScheduleLowering::run(ModuleOp moduleOp) {
   return success();
 }
 
+/// Copies the next value of an iter arg into the loop when it comes from
+/// outside (`c = x`, where the read of `x` was hoisted). The copy, a same-type
+/// bitcast, is a free wire: it is scheduled like any value the body computes,
+/// after the iter arg's readers, and can be a result of the loop.
+///
+/// In a `sequential` loop, the next value may also be
+///  - another iter arg's (`x2 = x1`), with a loop or a call inside,
+///    which may read `x2` until late. `x1`'s next value gets a copy too, as that
+///    may be what computes it;
+///  - what a loop inside computes, with other readers of the iter arg: they may
+///    come after that loop, and have to come before the update.
+/// A pipeline has no loops inside, and places `x2 = x1` itself.
+static void copyNextValues(scf::WhileOp loop, bool sequential) {
+  Operation *terminator = loop.getAfterBody()->getTerminator();
+  OpBuilder builder(terminator);
+  bool launches = llvm::any_of(*loop.getAfterBody(),
+                               [](Operation &op) { return isLaunchLikeOp(&op); });
+  llvm::BitVector copied(terminator->getNumOperands());
+  for (auto [i, next] : llvm::enumerate(terminator->getOperands())) {
+    auto arg = dyn_cast<BlockArgument>(next);
+    if (!loop.getAfter().isAncestor(next.getParentRegion())) {
+      copied.set(i);
+    } else if (!sequential) {
+      continue;
+    } else if (launches && arg && arg.getOwner() == loop.getAfterBody() &&
+               arg.getArgNumber() != i) {
+      copied.set(i);
+      copied.set(arg.getArgNumber());
+    } else if (Operation *inner = next.getDefiningOp();
+               isa_and_nonnull<LoopInterface>(inner)) {
+      // (Loops inside are scheduled already.)
+      if (llvm::any_of(loop.getAfterArguments()[i].getUsers(),
+                       [&](Operation *user) {
+                         return user != terminator && user != inner;
+                       }))
+        copied.set(i);
+    }
+  }
+  for (unsigned i : copied.set_bits()) {
+    OpOperand &yielded = terminator->getOpOperand(i);
+    Value next = yielded.get();
+    if (!isa<IntegerType, FloatType>(next.getType()))
+      continue;
+    yielded.set(arith::BitcastOp::create(builder, terminator->getLoc(),
+                                         next.getType(), next));
+  }
+}
+
 LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
   float cycleTime = config.cycleTimeNs;
 
@@ -1300,6 +1359,8 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
             ifOpConversion(loop.getOperation(), loop.getAfter(), predicateMap)))
       return failure();
 
+    copyNextValues(loop, /*sequential=*/false);
+
     // Populate the target operator types.
     ChainingModuloProblem moduloProblem =
         getChainingModuloProblem(loop, *dependenceAnalysis);
@@ -1361,6 +1422,8 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
             ifOpConversion(loop.getOperation(), loop.getAfter(), predicateMap)))
       return failure();
 
+    copyNextValues(loop, /*sequential=*/true);
+
     // Un-CSE yield operands that also feed same-iteration consumers. The
     // shared-operators problem places a WAR dependence from every reader of
     // an iter arg onto the producer of its NEXT value (the iter-arg register
@@ -1374,10 +1437,11 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
     // them).
     //
     // A producer with effects (a load) is not duplicated. Its conflict is
-    // when a reader of the iter arg it updates consumes its result: the
-    // reader precedes the update (WAR) yet follows the producer by its
-    // latency, a cycle, as when two loads of one cell merge (deriche's
-    // `xm1 = imgIn[i][j]` beside the `a2 * xm1` it replaces). The yield then
+    // when a reader of the iter arg it updates has to come after it: the
+    // reader precedes the update (WAR) yet follows the producer, a cycle, as
+    // when two loads of one cell merge (deriche's `xm1 = imgIn[i][j]` beside
+    // the `a2 * xm1` it replaces), or when it is stored to the memory the
+    // load reads (`x = t[i]; t[j] = c; c = x`). The yield then
     // takes a same-type bitcast of it, a free wire, whose update goes after
     // the reader, the value held in a register meanwhile.
     {
@@ -1391,9 +1455,9 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
         bool hasOtherUsers = llvm::any_of(
             def->getResult(0).getUsers(),
             [&](Operation *user) { return user != terminator; });
-        if (!hasOtherUsers)
-          continue;
         if (isMemoryEffectFree(def)) {
+          if (!hasOtherUsers)
+            continue;
           Operation *clone = cloneBuilder.clone(*def);
           yielded.set(clone->getResult(0));
           continue;
@@ -1405,7 +1469,8 @@ LogicalResult SCFToLoopScheduleLowering::runOnFunc(FuncOp funcOp) {
           continue;
         Type type = yielded.get().getType();
         if (isa<IntegerType, FloatType>(type) &&
-            readsItsUpdate(loop, yielded.getOperandNumber(), def))
+            readsItsUpdate(loop, yielded.getOperandNumber(), def,
+                           predicateMap, *dependenceAnalysis))
           yielded.set(arith::BitcastOp::create(cloneBuilder, def->getLoc(),
                                                type, yielded.get()));
       }
@@ -2710,6 +2775,18 @@ SCFToLoopScheduleLowering::createLoopSchedulePipeline(scf::WhileOp &loop,
     if (!llvm::is_contained(registerValues[condStartTime], condValue))
       registerValues[condStartTime].push_back(condValue);
     pipeTimes[condValue] = std::pair(condStartTime, condStartTime);
+  }
+
+  // A dynamic-latency load arrives in a stage of its own time, where the
+  // pipeline waits for it, also when only the next iteration reads it and
+  // nothing else is left to do by then.
+  for (auto *op : problem.getOperations()) {
+    if (!isDynamicLatencyOp(*op) || op->use_empty() || latencyOf(op) == 0)
+      continue;
+    unsigned arrival = *problem.getStartTime(op) + latencyOf(op);
+    for (unsigned i = registerValues.size(); i <= arrival; ++i)
+      registerValues.emplace_back(SmallVector<Value>());
+    newStartTimes.insert(arrival);
   }
 
   // Now make register Types and stageValueMaps

@@ -88,7 +88,10 @@ circt::analysis::LoopScheduleDependenceAnalysis::LoopScheduleDependenceAnalysis(
     auto destinationName = dependsOn.getAccessName();
     auto *destination =
         accessNameAnalysis.getOperationFromName(destinationName);
-    assert(destination != nullptr);
+    // An access that is gone (a store under an `if` that turned out never to
+    // run) orders nothing.
+    if (!destination)
+      continue;
     for (auto access : dependsOn.getBody().getOps<LoopScheduleAccessOp>()) {
       // Carried by an outer loop, which a pipeline over the inner one never
       // overlaps (see LoopScheduleAccessOp).
@@ -96,7 +99,8 @@ circt::analysis::LoopScheduleDependenceAnalysis::LoopScheduleDependenceAnalysis(
         continue;
       auto sourceName = access.getAccessName();
       auto *source = accessNameAnalysis.getOperationFromName(sourceName);
-      assert(source != nullptr);
+      if (!source)
+        continue;
       auto dist = access.getDist().value_or(0);
       if (auto *commonBlock =
               getCommonBlockInAffineScope(source, destination)) {

@@ -29,6 +29,8 @@ oplib.library @lib {
 hw.module.extern @int_mul_pipe_i32_l4(in %clk : i1 {oplib.clock}, in %reset : i1 {oplib.reset}, in %ce : i1 {oplib.enable}, in %lhs : i32 {oplib.operand = 0 : i32}, in %rhs : i32 {oplib.operand = 1 : i32}, out out : i32 {oplib.result = 0 : i32}) attributes {verilogName = "int_mul_pipe_i32_l4"}
 
 // CHECK-LABEL: hw.module @frame_shared
+// The child may be done before that: the frame waits for its own result too.
+// CHECK:       %frame0_results_ready = seq.compreg
 // CHECK:       hw.instance "mul_pipe_i32_hw_inst_0" @int_mul_pipe_i32_l4({{.*}}lhs: %[[LHS:[0-9]+]]: i32, rhs: %[[RHS:[0-9]+]]: i32)
 // The frame's product, held from cycle 4, read from the hold in cycle 5.
 // CHECK:       %[[HOLD:frame[0-9]+_hold_[0-9]+]] = seq.compreg.ce sym @{{[a-z0-9_]+}} %mul_pipe_i32_hw_inst_0.out, %clk, %{{[a-z0-9_]+}}

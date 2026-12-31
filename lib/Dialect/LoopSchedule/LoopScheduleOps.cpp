@@ -151,10 +151,16 @@ LogicalResult loopschedule::verifyLoop(Operation *op) {
     int64_t producedAt = -1;
     if (auto updAt = dyn_cast<LoopScheduleAtOp>(updPhase.getOperation());
         updAt && isa<LoopSchedulePipelineOp>(loop.getOperation()))
-      if (Operation *def = upd.getValue().getDefiningOp();
+    {
+      // Seen through the casts that carry floats as integers.
+      Value value = upd.getValue();
+      while (auto cast = value.getDefiningOp<arith::BitcastOp>())
+        value = cast.getIn();
+      if (Operation *def = value.getDefiningOp();
           def && updAt->isProperAncestor(def))
         if (unsigned latency = latencyOf(def); latency > 1)
           producedAt = updAt.getOffset() + latency - 1;
+    }
     SmallVector<PhaseInterface> validPhases;
     auto phases = loop.getBodyBlock()->getOps<PhaseInterface>();
     llvm::copy_if(phases, std::back_inserter(validPhases),
