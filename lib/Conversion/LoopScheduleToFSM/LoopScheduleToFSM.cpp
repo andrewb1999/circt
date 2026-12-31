@@ -12421,6 +12421,13 @@ LogicalResult LoopScheduleToFSMPass::lowerFunction(loopschedule::LoopScheduleFun
           mapping.map(frameResult, val);
           continue;
         }
+        if (entryKinds[ei] == -2) {
+          // A stateless frame only hands on what it awaited, which is held
+          // where it comes from. It never runs, so a register of its own
+          // would never load.
+          mapping.map(frameResult, val);
+          continue;
+        }
         // Multi-cycle leaf frames capture on their LAST cycle gate so
         // results computed in later `at` offsets are latched, not the
         // cycle-0 values.
